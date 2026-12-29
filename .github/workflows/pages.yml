@@ -1,0 +1,112 @@
+name: Hop Pages
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_sha256:
+        description: SHA-256 целевого ZIP релиза
+        type: string
+        required: true
+      dev_sha256:
+        description: SHA-256 целевого ZIP разработки
+        type: string
+        required: true
+      previous_release:
+        description: SHA-256 опубликованного релиза (кроме первого запуска)
+        type: string
+        required: false
+      previous_dev:
+        description: SHA-256 опубликованной разработки (кроме первого запуска)
+        type: string
+        required: false
+      bootstrap:
+        description: Первая публикация без manifest.json
+        type: boolean
+        default: false
+      publish:
+        description: Опубликовать на Pages после проверок
+        type: boolean
+        default: false
+
+permissions: {}
+concurrency:
+  group: hop-pages
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'sx1n90/hop-play' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      manifest: ${{ steps.site.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: false
+      - run: python3 -I -B .github/scripts/test_pages.py -v
+      - id: site
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA256: ${{ inputs.release_sha256 }}
+          DEV_SHA256: ${{ inputs.dev_sha256 }}
+          PREVIOUS_RELEASE: ${{ inputs.previous_release }}
+          PREVIOUS_DEV: ${{ inputs.previous_dev }}
+          BOOTSTRAP: ${{ inputs.bootstrap }}
+        run: python3 -I -B .github/scripts/pages.py prepare
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        if: inputs.publish
+        with:
+          path: _site
+
+  deploy:
+    needs: prepare
+    if: inputs.publish && github.run_attempt == '1' && needs.prepare.outputs.manifest != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Повторно проверить сайт после допуска к окружению
+        env:
+          PREVIOUS_RELEASE: ${{ inputs.previous_release }}
+          PREVIOUS_DEV: ${{ inputs.previous_dev }}
+          BOOTSTRAP: ${{ inputs.bootstrap }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/previous.json"
+          status=$(curl -sS --max-time 30 --max-filesize 65536 -o "$file" -w '%{http_code}' \
+            "https://sx1n90.github.io/hop-play/manifest.json?check=$GITHUB_RUN_ID-deploy")
+          if [[ "$BOOTSTRAP" == true ]]; then
+            [[ "$status" == 404 ]]
+          else
+            [[ "$status" == 200 ]]
+            jq -e '.release.sha256 == env.PREVIOUS_RELEASE and .dev.sha256 == env.PREVIOUS_DEV' "$file"
+          fi
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+  verify:
+    needs: [prepare, deploy]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: false
+      - env:
+          EXPECTED: ${{ needs.prepare.outputs.manifest }}
+        run: python3 -I -B .github/scripts/pages.py verify
